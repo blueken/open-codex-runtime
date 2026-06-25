@@ -63,6 +63,51 @@ function normalizeToolArguments(
   return JSON.stringify(args);
 }
 
+function parseTextToolCalls(content = "") {
+  if (typeof content !== "string") {
+    return [];
+  }
+
+  let text = content.trim();
+  const fencedMatch = text.match(
+    /^```(?:json)?\s*([\s\S]*?)\s*```$/i
+  );
+
+  if (fencedMatch) {
+    text = fencedMatch[1].trim();
+  }
+
+  if (!text.startsWith("{") || !text.endsWith("}")) {
+    return [];
+  }
+
+  let parsed;
+
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    typeof parsed.name !== "string" ||
+    !parsed.name.trim() ||
+    !parsed.arguments ||
+    typeof parsed.arguments !== "object" ||
+    Array.isArray(parsed.arguments)
+  ) {
+    return [];
+  }
+
+  return [{
+    name: parsed.name.trim(),
+    arguments: JSON.stringify(parsed.arguments)
+  }];
+}
+
 function toolOutputToUserText(output = "") {
   const clean = extractCommandOutput(output);
   return clean || output;
@@ -73,5 +118,6 @@ module.exports = {
   extractSessionId,
   isFatalToolFailure,
   normalizeToolArguments,
+  parseTextToolCalls,
   toolOutputToUserText
 };

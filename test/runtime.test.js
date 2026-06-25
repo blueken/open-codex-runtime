@@ -68,7 +68,7 @@ test("proxy preserves upstream errors and supports multiple tool calls", async t
       contentType: "application/json",
       body: JSON.stringify({
         choices: [{
-          finish_reason: "tool_calls",
+          finish_reason: "stop",
           message: {
             tool_calls: [
               {
@@ -88,6 +88,26 @@ test("proxy preserves upstream errors and supports multiple tool calls", async t
                 }
               }
             ]
+          }
+        }]
+      })
+    },
+    {
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        choices: [{
+          finish_reason: "stop",
+          message: {
+            content: JSON.stringify({
+              name: "exec_command",
+              arguments: {
+                cmd: "python -m pip install --upgrade pip",
+                sandbox_permissions: "use_default",
+                shell: "powershell",
+                tty: true
+              }
+            })
           }
         }]
       })
@@ -222,6 +242,40 @@ test("proxy preserves upstream errors and supports multiple tool calls", async t
   );
   assert.equal(receivedPayloads.length, 3);
   assert.equal(receivedPayloads[0].stream, false);
+
+  const textTool = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(requestBody)
+  });
+  const textToolBody = await textTool.text();
+  const textToolEvents = parseSse(textToolBody);
+  const textToolCompleted = textToolEvents.find(
+    event => event.type === "response.completed"
+  );
+
+  assert.equal(
+    textToolCompleted.response.output[0].type,
+    "function_call"
+  );
+  assert.equal(
+    textToolCompleted.response.output[0].name,
+    "exec_command"
+  );
+  assert.deepEqual(
+    JSON.parse(
+      textToolCompleted.response.output[0].arguments
+    ),
+    {
+      cmd: "python -m pip install --upgrade pip",
+      sandbox_permissions: "use_default",
+      shell: "powershell",
+      tty: true
+    }
+  );
+  assert.equal(receivedPayloads.length, 4);
 
   await new Promise(resolve => setTimeout(resolve, 50));
   for (let step = 1; step <= 6; step++) {

@@ -8,7 +8,10 @@ const {
 } = require("./config");
 const { logStep } = require("./logger");
 const {
+  extractSkillReferences,
   extractText,
+  resolveSkillPath,
+  selectContextItems,
   stripThink
 } = require("./messages");
 const { requestQwen } = require("./qwen-client");
@@ -26,6 +29,7 @@ const {
   extractSessionId,
   isFatalToolFailure,
   normalizeToolArguments,
+  parseTextToolCalls,
   toolOutputToUserText
 } = require("./tools");
 
@@ -192,7 +196,7 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
     }
   }
   
-  const msgs = currentItems.slice(-30);
+  const msgs = selectContextItems(currentItems, 30);
   let userPrompt = "";
 
   for (let i = msgs.length - 1; i >= 0; i--) {
@@ -229,8 +233,6 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
 
   const messages = [];
 
-  const loadedSkills = new Set();
-
   messages.push({
     role: "system",
     content:
@@ -251,8 +253,13 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
 
       禁止把工具调用写成自然语言。
       禁止输出“我应该调用工具”“我将调用工具”“参数是...”。
+      禁止把 {"name":"工具名","arguments":{...}} 作为普通文本输出。
       禁止输出 <think>。
       需要工具时，最终响应必须是 tool_call，而不是普通文本。
+
+      如果用户要求生成文件，大纲、计划、JSON 和中间素材都不是最终交付。
+      必须继续执行对应 Skill 流程，直到生成用户要求的最终文件；
+      如果确实无法生成，必须报告具体失败步骤，不能把中间产物描述为已完成。
       `
   });
   messages.push({
@@ -269,6 +276,52 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
       role: "system",
       content: req.body.instructions
     });
+  }
+
+  const loadedSkills = new Set();
+
+  for (const skill of extractSkillReferences(currentItems)) {
+    const resolvedPath = resolveSkillPath(skill.path);
+
+    if (!resolvedPath) {
+      logStep(2, "LOAD_SKILL_FAILED", {
+        name: skill.name,
+        path: skill.path,
+        error: "Skill path does not exist"
+      });
+      continue;
+    }
+
+    if (loadedSkills.has(resolvedPath)) {
+      continue;
+    }
+
+    loadedSkills.add(resolvedPath);
+
+    try {
+      const skillContent = fs.readFileSync(
+        resolvedPath,
+        "utf8"
+      );
+
+      logStep(2, "LOAD_SKILL", {
+        name: skill.name,
+        requestedPath: skill.path,
+        resolvedPath
+      });
+      messages.push({
+        role: "system",
+        content:
+          `Active Skill (${skill.name}):\n\n` +
+          skillContent
+      });
+    } catch (error) {
+      logStep(2, "LOAD_SKILL_FAILED", {
+        name: skill.name,
+        path: resolvedPath,
+        error: error.message
+      });
+    }
   }
 
   const callById = new Map();
@@ -346,42 +399,6 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
     const text = extractText(item);
     if (!text)
       continue;
-
-    // Skill 注入
-    const skillMatch = text.match(
-      /\[\$(.+?)\]\((.+?SKILL\.md)\)/i
-    );
-
-    if (skillMatch) {
-
-      const skillPath = skillMatch[2];
-      if (!loadedSkills.has(skillPath)) {
-
-        loadedSkills.add(skillPath);
-
-        try {
-
-          const skillContent = fs.readFileSync(skillPath, "utf8");
-
-          messages.push({
-            role: "system",
-            content:
-              "Active Skill:\n\n" +
-              skillContent
-          });
-
-        } catch (e) {
-
-          console.error(
-            "LOAD SKILL FAILED",
-            skillPath,
-            e.message
-          );
-
-        }
-      }
-      
-    }
 
     messages.push({
       role: item.role === "developer" ? "system" : item.role,
@@ -466,14 +483,31 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
 
   const choice = data.choices?.[0];
   const message = choice?.message || {};
-  const toolCalls = message.tool_calls || [];
+  const structuredToolCalls = message.tool_calls || [];
+  const textToolCalls =
+    structuredToolCalls.length === 0
+      ? parseTextToolCalls(
+          stripThink(message.content || "")
+        ).map(toolCall => ({
+          type: "function",
+          function: toolCall
+        }))
+      : [];
+  const toolCalls = structuredToolCalls.length > 0
+    ? structuredToolCalls
+    : textToolCalls;
 
   logStep(5, "PARSE_TOOL_CALLS", {
     count: toolCalls.length,
+    source: structuredToolCalls.length > 0
+      ? "structured"
+      : textToolCalls.length > 0
+        ? "text_json"
+        : "none",
     toolCalls
   });
 
-  if (choice?.finish_reason === "tool_calls" && toolCalls.length > 0) {
+  if (toolCalls.length > 0) {
     const allowedToolNames = new Set(
       tools.map(t => t.function.name)
     );
@@ -521,10 +555,7 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
     });
   }
 
-  const text =
-  choice?.finish_reason === "tool_calls"
-    ? ""
-    : stripThink(message.content || "");
+  const text = stripThink(message.content || "");
 
   return sendFinalTextSse(res, {
     responseId,
