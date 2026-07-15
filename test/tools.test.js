@@ -2,6 +2,8 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 
 const {
+  getToolCallLoopState,
+  normalizeRequestTools,
   parseTextToolCalls
 } = require("../tools");
 const {
@@ -42,6 +44,77 @@ test("parseTextToolCalls accepts only isolated tool JSON", () => {
     []
   );
   assert.deepEqual(parseTextToolCalls("not json"), []);
+});
+
+test("namespace tools are not exposed as callable functions", () => {
+  const tools = normalizeRequestTools([
+    {
+      type: "function",
+      name: "exec_command",
+      description: "Run a command",
+      parameters: {
+        type: "object",
+        properties: {}
+      }
+    },
+    {
+      type: "namespace",
+      name: "codex_app",
+      tools: [{
+        type: "function",
+        name: "load_workspace_dependencies",
+        description: "Locate bundled runtimes",
+        parameters: {
+          type: "object",
+          properties: {}
+        }
+      }]
+    },
+    {
+      type: "image_generation"
+    }
+  ]);
+
+  assert.deepEqual(
+    tools.map(tool => tool.function.name),
+    ["exec_command"]
+  );
+});
+
+test("tool loop state detects repeated calls but allows polling", () => {
+  const user = {
+    type: "message",
+    role: "user",
+    content: []
+  };
+  const repeated = [
+    user,
+    ...Array.from({ length: 3 }, (_, index) => ({
+      type: "function_call",
+      call_id: `call_${index}`,
+      name: "exec_command",
+      arguments: "{\"cmd\":\"pip install filelock\"}"
+    }))
+  ];
+  const polling = [
+    user,
+    ...Array.from({ length: 5 }, (_, index) => ({
+      type: "function_call",
+      call_id: `poll_${index}`,
+      name: "write_stdin",
+      arguments:
+        "{\"session_id\":1,\"chars\":\"\",\"yield_time_ms\":10000}"
+    }))
+  ];
+
+  assert.equal(
+    getToolCallLoopState(repeated).identicalTailCount,
+    3
+  );
+  assert.equal(
+    getToolCallLoopState(polling).identicalTailCount,
+    0
+  );
 });
 
 test("skill paths adapt to Windows, WSL, and Linux", () => {

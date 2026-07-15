@@ -2,6 +2,8 @@ const fs = require("fs");
 const express = require("express");
 const {
   HOST,
+  MAX_IDENTICAL_TOOL_CALLS,
+  MAX_TOOL_CALLS_PER_TURN,
   MODEL,
   PORT,
   TARGET
@@ -27,9 +29,12 @@ const {
 const {
   extractCommandOutput,
   extractSessionId,
+  getToolCallLoopState,
   isFatalToolFailure,
+  normalizeRequestTools,
   normalizeToolArguments,
   parseTextToolCalls,
+  summarizeToolCapabilities,
   toolOutputToUserText
 } = require("./tools");
 
@@ -108,6 +113,40 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
   );
 
   const currentItems = input;
+  const toolLoopState = getToolCallLoopState(
+    currentItems
+  );
+
+  if (
+    toolLoopState.callCount >=
+    MAX_TOOL_CALLS_PER_TURN
+  ) {
+    return sendFinalTextSse(res, {
+      responseId,
+      messageId,
+      createdAt,
+      model: req.body.model || MODEL,
+      text:
+        "工具调用轮次已达到安全上限，已停止可能的死循环。\n\n" +
+        `本轮工具调用次数：${toolLoopState.callCount}`
+    });
+  }
+
+  if (
+    toolLoopState.identicalTailCount >=
+    MAX_IDENTICAL_TOOL_CALLS
+  ) {
+    return sendFinalTextSse(res, {
+      responseId,
+      messageId,
+      createdAt,
+      model: req.body.model || MODEL,
+      text:
+        "检测到相同工具调用连续重复，已停止可能的死循环。\n\n" +
+        `工具：${toolLoopState.lastCall?.name || "unknown"}\n` +
+        `连续重复次数：${toolLoopState.identicalTailCount}`
+    });
+  }
 
   // const currentItems =
   // lastUserIndexInInput >= 0
@@ -217,19 +256,10 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
     }
   }
   
-  const tools = (req.body.tools || [])
-  .filter(t => t.type === "function")
-  .map(t => ({
-      type: "function",
-      function: {
-          name: t.name,
-          description: t.description || "",
-          parameters: t.parameters || {
-              type: "object",
-              properties: {}
-          }
-      }
-  }))
+  const requestTools = req.body.tools || [];
+  const tools = normalizeRequestTools(requestTools);
+  const toolCapabilities =
+    summarizeToolCapabilities(requestTools);
 
   const messages = [];
 
@@ -261,6 +291,25 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
       必须继续执行对应 Skill 流程，直到生成用户要求的最终文件；
       如果确实无法生成，必须报告具体失败步骤，不能把中间产物描述为已完成。
       `
+  });
+  messages.push({
+    role: "system",
+    content: `
+      制品生成任务的运行时规则：
+
+      禁止把“尝试升级 pip”作为依赖缺失后的第一步。
+      禁止在同一依赖安装失败后反复连接 PyPI。
+
+      当前模型通过 Chat Completions 兼容层运行。
+      Codex namespace 工具（例如 load_workspace_dependencies）
+      不能通过普通 function_call 调用，也不会出现在可用工具列表中。
+      禁止生成或尝试调用这些 namespace 工具。
+
+      OpenAI Responses 的托管 image_generation 工具不能由该后端直接执行。
+      即使原始请求声明了 image_generation，也不得声称已选择内置图片后端。
+      必须选择 Skill 已配置且实际可调用的 CLI/API 图片后端；
+      如果没有可用图片后端，应明确报告图片生成后端不可用。
+    `
   });
   messages.push({
     role: "system",
@@ -420,7 +469,8 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
   logStep(2, "PARSE_MESSAGES", {
     inputItems: currentItems.length,
     messages: messages.length,
-    tools: tools.length
+    tools: tools.length,
+    toolCapabilities
   });
   logStep(3, "CALL_QWEN", payload);
 
@@ -439,7 +489,11 @@ app.post("/v1/responses", express.json({ limit: "50mb" }), async (req, res) => {
         model: req.body.model || MODEL,
         text:
           "Qwen服务暂时不可用。\n\n" +
-          e.message
+          (
+            e.name === "AbortError"
+              ? "Qwen 请求达到超时上限，已停止等待且不会重试超时请求。"
+              : e.message
+          )
       }
     );
 

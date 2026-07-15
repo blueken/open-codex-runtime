@@ -111,6 +111,25 @@ test("proxy preserves upstream errors and supports multiple tool calls", async t
           }
         }]
       })
+    },
+    {
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        choices: [{
+          finish_reason: "tool_calls",
+          message: {
+            tool_calls: [{
+              id: "call_namespace",
+              type: "function",
+              function: {
+                name: "load_workspace_dependencies",
+                arguments: "{}"
+              }
+            }]
+          }
+        }]
+      })
     }
   ];
   const receivedPayloads = [];
@@ -186,6 +205,22 @@ test("proxy preserves upstream errors and supports multiple tool calls", async t
           type: "object",
           properties: {}
         }
+      },
+      {
+        type: "namespace",
+        name: "codex_app",
+        tools: [{
+          type: "function",
+          name: "load_workspace_dependencies",
+          description: "Locate bundled runtimes",
+          parameters: {
+            type: "object",
+            properties: {}
+          }
+        }]
+      },
+      {
+        type: "image_generation"
       }
     ]
   };
@@ -276,6 +311,79 @@ test("proxy preserves upstream errors and supports multiple tool calls", async t
     }
   );
   assert.equal(receivedPayloads.length, 4);
+  assert.deepEqual(
+    receivedPayloads[0].tools.map(
+      tool => tool.function.name
+    ),
+    [
+      "exec_command",
+      "write_stdin"
+    ]
+  );
+  assert.match(
+    receivedPayloads[0].messages
+      .map(message => message.content || "")
+      .join("\n"),
+    /托管 image_generation 工具不能由该后端直接执行/
+  );
+  assert.match(
+    receivedPayloads[0].messages
+      .map(message => message.content || "")
+      .join("\n"),
+    /load_workspace_dependencies[\s\S]*不能通过普通 function_call 调用/
+  );
+
+  const namespaceCall = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(requestBody)
+  });
+  const namespaceCallBody = await namespaceCall.text();
+  const namespaceEvents = parseSse(namespaceCallBody);
+  const namespaceCompleted = namespaceEvents.find(
+    event => event.type === "response.completed"
+  );
+
+  assert.equal(
+    namespaceCompleted.response.output[0].type,
+    "message"
+  );
+  assert.match(
+    namespaceCompleted.response.output[0]
+      .content[0].text,
+    /模型生成了不存在的工具：load_workspace_dependencies/
+  );
+  assert.equal(receivedPayloads.length, 5);
+
+  const repeatedCallRequest = {
+    ...requestBody,
+    input: [
+      ...requestBody.input,
+      ...Array.from({ length: 3 }, (_, index) => ({
+        type: "function_call",
+        call_id: `repeat_${index}`,
+        name: "exec_command",
+        arguments:
+          "{\"cmd\":\"python -m pip install filelock\"}"
+      }))
+    ]
+  };
+  const repeatedCall = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(repeatedCallRequest)
+  });
+  const repeatedCallBody = await repeatedCall.text();
+
+  assert.match(
+    repeatedCallBody,
+    /检测到相同工具调用连续重复/
+  );
+  assert.equal(receivedPayloads.length, 5);
 
   await new Promise(resolve => setTimeout(resolve, 50));
   for (let step = 1; step <= 6; step++) {

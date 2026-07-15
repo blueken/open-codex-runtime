@@ -1,4 +1,5 @@
 const {
+  FETCH_MAX_RETRIES,
   FETCH_TIMEOUT_MS,
   TARGET
 } = require("./config");
@@ -20,7 +21,30 @@ async function fetchWithTimeout(url, options) {
   }
 }
 
-async function fetchWithRetry(url, options, maxRetry = 3) {
+function isTimeoutError(error) {
+  return (
+    error?.name === "AbortError" ||
+    error?.cause?.name === "AbortError" ||
+    error?.cause?.code === "UND_ERR_ABORTED"
+  );
+}
+
+function formatFetchError(error) {
+  return [
+    error?.message,
+    error?.cause?.code,
+    error?.cause?.address &&
+      `address=${error.cause.address}`,
+    error?.cause?.port &&
+      `port=${error.cause.port}`
+  ].filter(Boolean).join(" ");
+}
+
+async function fetchWithRetry(
+  url,
+  options,
+  maxRetry = FETCH_MAX_RETRIES
+) {
   let lastError;
 
   for (let attempt = 1; attempt <= maxRetry; attempt++) {
@@ -30,8 +54,12 @@ async function fetchWithRetry(url, options, maxRetry = 3) {
       lastError = error;
       console.error(
         `FETCH FAILED attempt=${attempt}`,
-        error.message
+        formatFetchError(error)
       );
+
+      if (isTimeoutError(error)) {
+        break;
+      }
 
       if (attempt < maxRetry) {
         await new Promise(resolve =>
@@ -60,5 +88,7 @@ async function requestQwen(payload) {
 module.exports = {
   fetchWithRetry,
   fetchWithTimeout,
+  formatFetchError,
+  isTimeoutError,
   requestQwen
 };

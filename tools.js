@@ -108,6 +108,101 @@ function parseTextToolCalls(content = "") {
   }];
 }
 
+function normalizeRequestTools(requestTools = []) {
+  return requestTools
+    .filter(tool =>
+      tool.type === "function" &&
+      typeof tool.name === "string" &&
+      tool.name
+    )
+    .map(tool => ({
+      type: "function",
+      function: {
+        name: tool.name,
+        description: tool.description || "",
+        parameters: tool.parameters || {
+          type: "object",
+          properties: {}
+        }
+      }
+    }));
+}
+
+function summarizeToolCapabilities(requestTools = []) {
+  const nativeToolTypes = requestTools
+    .filter(tool =>
+      tool.type !== "function" &&
+      tool.type !== "namespace"
+    )
+    .map(tool => tool.type)
+    .filter(Boolean);
+  const unavailableNamespaceTools = requestTools
+    .filter(tool => tool.type === "namespace")
+    .flatMap(namespace =>
+      (namespace.tools || [])
+        .filter(tool => tool.type === "function")
+        .map(tool => ({
+          namespace: namespace.name || "",
+          name: tool.name
+        }))
+    );
+
+  return {
+    hasImageGeneration:
+      nativeToolTypes.includes("image_generation"),
+    nativeToolTypes: [...new Set(nativeToolTypes)],
+    unavailableNamespaceTools
+  };
+}
+
+function getToolCallLoopState(items = []) {
+  const lastUserIndex = items.findLastIndex(
+    item =>
+      item.type === "message" &&
+      item.role === "user"
+  );
+  const calls = items
+    .slice(lastUserIndex + 1)
+    .filter(item => item.type === "function_call");
+  let identicalTailCount = 0;
+  let lastFingerprint = null;
+
+  for (
+    let index = calls.length - 1;
+    index >= 0;
+    index--
+  ) {
+    const call = calls[index];
+    const fingerprint = JSON.stringify({
+      name: call.name || "",
+      arguments: call.arguments || "{}"
+    });
+
+    if (lastFingerprint === null) {
+      lastFingerprint = fingerprint;
+      identicalTailCount = 1;
+      continue;
+    }
+
+    if (fingerprint !== lastFingerprint) {
+      break;
+    }
+
+    identicalTailCount++;
+  }
+
+  const lastCall = calls.at(-1) || null;
+
+  return {
+    callCount: calls.length,
+    identicalTailCount:
+      lastCall?.name === "write_stdin"
+        ? 0
+        : identicalTailCount,
+    lastCall
+  };
+}
+
 function toolOutputToUserText(output = "") {
   const clean = extractCommandOutput(output);
   return clean || output;
@@ -116,8 +211,11 @@ function toolOutputToUserText(output = "") {
 module.exports = {
   extractCommandOutput,
   extractSessionId,
+  getToolCallLoopState,
   isFatalToolFailure,
+  normalizeRequestTools,
   normalizeToolArguments,
   parseTextToolCalls,
+  summarizeToolCapabilities,
   toolOutputToUserText
 };
